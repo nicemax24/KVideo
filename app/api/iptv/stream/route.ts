@@ -94,7 +94,7 @@ const CORS_HEADERS = {
 export async function GET(request: NextRequest) {
   const runtimeFeatures = getRuntimeFeatures();
 
-  if (!runtimeFeatures.iptvEnabled) {
+  if (!runtimeFeatures.iptvEnabled || !runtimeFeatures.mediaProxyEnabled) {
     return NextResponse.json(
       {
         error: 'IPTV relay is disabled on this deployment',

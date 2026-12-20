@@ -57,13 +57,6 @@ async function fetchWithConcurrencyLimit<T>(
   return results;
 }
 
-function buildIPTVProxyUrl(url: string, ua?: string, referer?: string): string {
-  const params = new URLSearchParams({ url });
-  if (ua) params.set('ua', ua);
-  if (referer) params.set('referer', referer);
-  return `/api/iptv?${params.toString()}`;
-}
-
 async function loadPlaylistChannels(
   rootSource: IPTVSource,
   target: { name: string; url: string; httpUserAgent?: string; httpReferrer?: string },
@@ -77,7 +70,11 @@ async function loadPlaylistChannels(
   visited.add(target.url);
 
   try {
-    const res = await fetch(buildIPTVProxyUrl(target.url, target.httpUserAgent, target.httpReferrer));
+    const url = new URL(target.url, window.location.href);
+    if (url.protocol !== 'https:' && url.origin !== window.location.origin) {
+      return { channels: [], groups: [] };
+    }
+    const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
     if (!res.ok) {
       return { channels: [], groups: [] };
     }
@@ -175,7 +172,9 @@ export const useIPTVStore = create<IPTVStore>()(
             .filter((entry) => !existingUrls.has(entry.url))
             .map((entry, index) => ({
               id: `iptv-builtin-${index}-${entry.url}`,
-              name: entry.name || `直播源 ${index + 1}`,
+              name: entry.url.endsWith('/iptv-cn.m3u') ? '中文直连'
+                : entry.url.endsWith('/iptv.m3u') ? '国际直连'
+                : entry.name || `直播源 ${index + 1}`,
               url: entry.url,
               addedAt: Date.now(),
               kind: 'builtin' as const,

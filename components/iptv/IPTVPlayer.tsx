@@ -39,14 +39,6 @@ interface IPTVPlayerProps {
   sources?: IPTVSource[];
 }
 
-function getProxiedUrl(url: string, ua?: string, referer?: string): string {
-  let proxyUrl = `/api/iptv/stream?`;
-  if (ua) proxyUrl += `ua=${encodeURIComponent(ua)}&`;
-  if (referer) proxyUrl += `referer=${encodeURIComponent(referer)}&`;
-  proxyUrl += `url=${encodeURIComponent(url)}`;
-  return proxyUrl;
-}
-
 function formatTime(seconds: number): string {
   if (!isFinite(seconds) || seconds < 0) return '0:00';
   const h = Math.floor(seconds / 3600);
@@ -74,6 +66,7 @@ function getSeekRange(video: HTMLVideoElement): { start: number; end: number; du
 
 export function IPTVPlayer({ channel, onClose, channels, onChannelChange, channelsBySource, sources }: IPTVPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const nativeEvents = useRef<AbortController | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const activeChannelRef = useRef<HTMLButtonElement>(null);
@@ -233,6 +226,7 @@ export function IPTVPlayer({ channel, onClose, channels, onChannelChange, channe
     setDuration(0);
     setSeekWindow(null);
 
+    nativeEvents.current?.abort();
     // Clean up previous
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -245,12 +239,12 @@ export function IPTVPlayer({ channel, onClose, channels, onChannelChange, channe
     video.removeAttribute('src');
     video.load();
 
-    const proxiedUrl = getProxiedUrl(url, channel.httpUserAgent, channel.httpReferrer);
-    const hasCustomHeaders = !!(channel.httpUserAgent || channel.httpReferrer);
-    // When custom headers are needed, skip direct attempt (browsers cannot set
-    // User-Agent on XHR/fetch). Always go through our proxy which can forward
-    // the headers server-side. This fixes audio-only issues on CCTV and similar.
-    const initialUrl = hasCustomHeaders ? proxiedUrl : url;
+    // Keep playback in the browser, including retries.
+    if (!/^https:\/\//i.test(url)) {
+      setIsLoading(false);
+      setError('仅支持 HTTPS 直连，请切换线路');
+      return;
+    }
 
     // Global loading timeout
     let loadingResolved = false;
@@ -282,72 +276,7 @@ export function IPTVPlayer({ channel, onClose, channels, onChannelChange, channe
       const hls = new Hls(HLS_LIVE_CONFIG);
       hlsRef.current = hls;
 
-      let triedProxy = false;
-      let triedDirect = false;
-
-      const tryDirectVideo = (directUrl: string) => {
-        if (triedDirect) {
-          markError('播放错误，请尝试其他线路或频道');
-          return;
-        }
-        triedDirect = true;
-        const vid = videoRef.current;
-        if (!vid) return;
-        vid.src = directUrl;
-        vid.addEventListener('canplay', () => {
-          markLoaded();
-          vid.play().catch(() => {});
-        }, { once: true });
-        vid.addEventListener('error', () => {
-          if (directUrl === url) {
-            // Try proxied direct video
-            const vid2 = videoRef.current;
-            if (!vid2) return;
-            vid2.src = proxiedUrl;
-            vid2.addEventListener('canplay', () => {
-              markLoaded();
-              vid2.play().catch(() => {});
-            }, { once: true });
-            vid2.addEventListener('error', () => {
-              markError('播放错误，请尝试其他线路或频道');
-            }, { once: true });
-          } else {
-            markError('播放错误，请尝试其他线路或频道');
-          }
-        }, { once: true });
-      };
-
-      const tryWithProxy = () => {
-        if (triedProxy) {
-          tryDirectVideo(url);
-          return;
-        }
-        triedProxy = true;
-        hls.destroy();
-        const hlsProxy = new Hls(HLS_LIVE_CONFIG);
-        hlsRef.current = hlsProxy;
-        hlsProxy.loadSource(proxiedUrl);
-        hlsProxy.attachMedia(video);
-
-        // Filter HEVC levels for proxy attempt too
-        hlsProxy.on(Hls.Events.MANIFEST_PARSED, () => {
-          filterHEVCLevels(hlsProxy);
-          markLoaded();
-          video.play().catch(() => {});
-        });
-        hlsProxy.on(Hls.Events.ERROR, (_, data) => {
-          if (data.fatal) {
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-              hlsProxy.recoverMediaError();
-            } else {
-              hlsProxy.destroy();
-              hlsRef.current = null;
-              tryDirectVideo(url);
-            }
-          }
-        });
-      };
-
+      let recovered = false;
       // Helper: Filter out HEVC levels that browser may not support (fixes audio-only issue)
       const filterHEVCLevels = (hlsInstance: Hls) => {
         if (!hlsInstance.levels || hlsInstance.levels.length <= 1) return;
@@ -366,8 +295,7 @@ export function IPTVPlayer({ channel, onClose, channels, onChannelChange, channe
         }
       };
 
-      // First try initial URL (direct or proxied based on custom headers)
-      hls.loadSource(initialUrl);
+      hls.loadSource(url);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         // Filter HEVC levels to prevent audio-only playback
@@ -376,66 +304,38 @@ export function IPTVPlayer({ channel, onClose, channels, onChannelChange, channe
         video.play().catch(() => {});
       });
       hls.on(Hls.Events.ERROR, (_, data) => {
-        if (data.fatal) {
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            tryWithProxy();
-          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-          } else {
-            tryWithProxy();
-          }
+        if (!data.fatal || hlsRef.current !== hls) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
+          recovered = true;
+          hls.recoverMediaError();
+          return;
         }
+        hls.destroy();
+        hlsRef.current = null;
+        markLoaded();
+        setError('直连播放失败，请切换线路或频道');
       });
-    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      // Native HLS (Safari/iOS)
-      video.src = initialUrl;
-      video.addEventListener('canplay', () => {
-        markLoaded();
-        video.play().catch(() => {});
-      }, { once: true });
-      video.addEventListener('error', () => {
-        // If direct failed, try proxy; if already proxied, fail
-        if (initialUrl === proxiedUrl) {
-          markError('播放错误');
-          return;
-        }
-        video.src = proxiedUrl;
-        video.addEventListener('canplay', () => {
-          markLoaded();
-          video.play().catch(() => {});
-        }, { once: true });
-        video.addEventListener('error', () => {
-          markError('播放错误');
-        }, { once: true });
-      }, { once: true });
     } else {
-      // Direct video fallback
-      video.src = initialUrl;
+      video.src = url;
+      const events = new AbortController();
+      nativeEvents.current = events;
       video.addEventListener('canplay', () => {
         markLoaded();
         video.play().catch(() => {});
-      }, { once: true });
+      }, { once: true, signal: events.signal });
       video.addEventListener('error', () => {
-        if (initialUrl === proxiedUrl) {
-          markError('播放错误，请尝试其他频道');
-          return;
-        }
-        video.src = proxiedUrl;
-        video.addEventListener('canplay', () => {
-          markLoaded();
-          video.play().catch(() => {});
-        }, { once: true });
-        video.addEventListener('error', () => {
-          markError('播放错误，请尝试其他频道');
-        }, { once: true });
-      }, { once: true });
+        if (video.src !== url) return;
+        markLoaded();
+        setError('直连播放失败，请切换线路或频道');
+      }, { once: true, signal: events.signal });
     }
-  }, [channel.httpUserAgent, channel.httpReferrer]);
+  }, []);
 
   // Load on channel/route change
   useEffect(() => {
     loadChannel(currentUrl);
     return () => {
+      nativeEvents.current?.abort();
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;

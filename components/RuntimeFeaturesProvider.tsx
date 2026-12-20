@@ -8,7 +8,7 @@ const defaultRuntimeFeatures: RuntimeFeatures = {
   deploymentProvider: 'self-hosted',
   deploymentProviderLabel: '自托管',
   restrictedManagedDeployment: false,
-  mediaProxyEnabled: true,
+  mediaProxyEnabled: false,
   iptvEnabled: true,
   restrictionSummary: null,
 };
